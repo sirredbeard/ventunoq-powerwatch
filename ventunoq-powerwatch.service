@@ -1,17 +1,24 @@
 [Unit]
 Description=VENTUNO Q power and sensor logger
 After=local-fs.target
+RequiresMountsFor=/data/ventunoq-powerwatch-evidence
 
 [Service]
 Type=simple
+ExecStartPre=+/opt/ventunoq-powerwatch/ventunoq-powerwatch --capture-pstore /run/ventunoq-powerwatch/pstore
 ExecStart=/opt/ventunoq-powerwatch/ventunoq-powerwatch
 DynamicUser=yes
 StateDirectory=ventunoq-powerwatch
 StateDirectoryMode=0750
+RuntimeDirectory=ventunoq-powerwatch
+RuntimeDirectoryMode=0700
+SupplementaryGroups=systemd-journal powerwatch-archive
+UMask=0007
 Restart=on-failure
 RestartSec=2
 NoNewPrivileges=yes
 ProtectSystem=strict
+ReadWritePaths=/data/ventunoq-powerwatch-evidence
 ProtectHome=yes
 PrivateTmp=yes
 

@@ -18,12 +18,25 @@ internal static class Program
     {
         try
         {
+            if (args.Length == 2 && args[0] == "--capture-pstore")
+            {
+                Evidence.CapturePstore(args[1]);
+                return 0;
+            }
+            if (args.Length == 6 && args[0] == "--bundle" && args[2] == "--archive" && args[4] == "--output")
+            {
+                Evidence.Bundle(args[1], args[3], args[5]);
+                return 0;
+            }
             string path = args.Length switch
             {
                 0 => "/var/lib/ventunoq-powerwatch/powerwatch.jsonl",
                 2 when args[0] == "--log" => Path.GetFullPath(args[1]),
-                _ => throw new ArgumentException("Usage: ventunoq-powerwatch [--log PATH]")
+                4 when args[0] == "--log" && args[2] == "--archive" => Path.GetFullPath(args[1]),
+                _ => throw new ArgumentException("Usage: ventunoq-powerwatch [--log PATH [--archive DIR]] or --bundle ID --archive DIR --output ZIP")
             };
+            string? archive = args.Length == 0 ? "/data/ventunoq-powerwatch-evidence" :
+                              args.Length == 4 ? Path.GetFullPath(args[3]) : null;
             string bootId = File.ReadAllText("/proc/sys/kernel/random/boot_id").Trim();
             if (!Guid.TryParse(bootId, out _))
                 throw new InvalidDataException("Invalid boot ID");
@@ -41,20 +54,33 @@ internal static class Program
             });
             using var log = new DurableLog(path);
             Recovery recovery = log.Recover();
+            using var evidence = archive == null ? null : new Evidence(archive, path, bootId, recovery);
             var sensors = new Sensors();
-            log.Append(Record("start", bootId, new { previous = recovery }));
+            void Append(object record)
+            {
+                byte[] line = DurableLog.Serialize(record);
+                log.AppendBytes(line);
+                evidence?.Append(line);
+            }
+            Append(Record("start", bootId, new { previous = recovery }));
             try
             {
+                double? lastSample = null;
                 using var timer = new PeriodicTimer(TimeSpan.FromSeconds(1));
                 do
                 {
-                    log.Append(Record("sample", bootId, sensors.Read()));
+                    double now = Sensors.Uptime();
+                    string wall = DateTimeOffset.UtcNow.ToString("O", CultureInfo.InvariantCulture);
+                    if (lastSample is double previous && now - previous > 2.0)
+                        Append(Record("gap", bootId, new { previous_uptime_seconds = previous, current_uptime_seconds = now, gap_seconds = now - previous }));
+                    Append(new { kind = "sample", boot_id = bootId, wall_time = wall, uptime_seconds = now, data = sensors.Read() });
+                    lastSample = now;
                 } while (await timer.WaitForNextTickAsync(cancel.Token));
             }
             catch (OperationCanceledException) when (cancel.IsCancellationRequested)
             {
             }
-            log.Append(Record("stop", bootId, new { reason = "signal" }));
+            Append(Record("stop", bootId, new { reason = "signal" }));
             return 0;
         }
         catch (Exception ex)
@@ -75,7 +101,8 @@ internal static class Program
 }
 
 internal sealed record Recovery(bool? Clean, string? LastWallTime, string? LastBootId,
-                                string? LastKind, long TruncatedBytes);
+                                string? LastKind, long TruncatedBytes, double? LastUptimeSeconds = null,
+                                long ValidBytes = 0);
 
 internal sealed class DurableLog : IDisposable
 {
@@ -124,8 +151,9 @@ internal sealed class DurableLog : IDisposable
         using JsonDocument document = JsonDocument.Parse(line);
         JsonElement record = document.RootElement;
         string? kind = record.GetProperty("kind").GetString();
+        double? uptime = record.TryGetProperty("uptime_seconds", out JsonElement u) && u.TryGetDouble(out double n) ? n : null;
         return new(kind == "stop" && length == validLength, record.GetProperty("wall_time").GetString(),
-                   record.GetProperty("boot_id").GetString(), kind, length - validLength);
+                   record.GetProperty("boot_id").GetString(), kind, length - validLength, uptime, validLength);
     }
 
     private long FindNewline(long before)
@@ -143,16 +171,20 @@ internal sealed class DurableLog : IDisposable
         return -1;
     }
 
-    public void Append(object record)
+    public static byte[] Serialize(object record)
     {
         byte[] line = JsonSerializer.SerializeToUtf8Bytes(record, new JsonSerializerOptions
         {
             PropertyNamingPolicy = JsonNamingPolicy.SnakeCaseLower,
             DefaultIgnoreCondition = JsonIgnoreCondition.Never
         });
+        return [.. line, (byte)'\n'];
+    }
+
+    public void AppendBytes(byte[] line)
+    {
         stream.Position = stream.Length;
         stream.Write(line);
-        stream.WriteByte((byte)'\n');
         stream.Flush(true);
     }
 
@@ -172,6 +204,30 @@ internal static partial class Native
     [LibraryImport("libc", EntryPoint = "fsync", SetLastError = true)]
     private static partial int Fsync(SafeFileHandle fd);
 
+    [LibraryImport("libc", EntryPoint = "ntp_gettimex", SetLastError = true)]
+    private static partial int NtpGetTimex(nint value);
+
+    public static object NtpState()
+    {
+        if (RuntimeInformation.ProcessArchitecture != Architecture.Arm64 || IntPtr.Size != 8)
+            return new { error = "NTP structure layout is only verified on Linux ARM64" };
+        nint buffer = Marshal.AllocHGlobal(72);
+        try
+        {
+            int state = NtpGetTimex(buffer);
+            if (state < 0) return new { error = new Win32Exception(Marshal.GetLastPInvokeError()).Message };
+            return new
+            {
+                state,
+                synchronized = state != 5,
+                max_error_us = Marshal.ReadInt64(buffer, 16),
+                estimated_error_us = Marshal.ReadInt64(buffer, 24),
+                tai_offset_seconds = Marshal.ReadInt64(buffer, 32)
+            };
+        }
+        finally { Marshal.FreeHGlobal(buffer); }
+    }
+
     public static void SyncDirectory(string path)
     {
         using SafeFileHandle fd = Open(path, 0x80000);
@@ -185,7 +241,7 @@ internal sealed class Sensors
     private ulong? lastTotal;
     private ulong? lastIdle;
 
-    private static string? ReadText(string path)
+    internal static string? ReadText(string path)
     {
         try { return File.ReadAllText(path).Trim(); }
         catch (IOException) { return null; }
@@ -195,7 +251,7 @@ internal sealed class Sensors
     private static long? ReadLong(string path) =>
         long.TryParse(ReadText(path), NumberStyles.Integer, CultureInfo.InvariantCulture, out long v) ? v : null;
 
-    private static string[] Directories(string path, string pattern)
+    internal static string[] Directories(string path, string pattern)
     {
         try { return Directory.GetDirectories(path, pattern).Order(StringComparer.Ordinal).ToArray(); }
         catch (IOException) { return []; }
@@ -267,7 +323,8 @@ internal sealed class Sensors
             cpu = new { loadavg = ReadText("/proc/loadavg"), utilization_percent = CpuUtilization() },
             cpufreq,
             thermal,
-            meminfo = memory
+            meminfo = memory,
+            extended = ExtendedSensors.Read()
         };
     }
 
